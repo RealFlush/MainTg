@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,7 +45,6 @@ def init_publication_db() -> None:
 
 def _visible_caption_length(value: str) -> int:
     """Count rendered text approximately; Telegram ignores HTML tags."""
-    import re
     return len(html.unescape(re.sub(r"<[^>]*>", "", value)))
 
 
@@ -67,7 +67,6 @@ def build_caption(post: dict[str, Any]) -> str:
     suffix = source_line
     available = CAPTION_LIMIT - _visible_caption_length(prefix + suffix)
     if available < 80:
-        # Keep the post readable even when source domains are unusually long.
         suffix = ""
         available = CAPTION_LIMIT - _visible_caption_length(prefix)
     if available < 1:
@@ -128,6 +127,20 @@ def _set_publication(post_id: int, state: str, message_id: int | None = None,
             conn.execute("UPDATE posts SET status = ? WHERE id = ?", (state, post_id))
 
 
+def failed_image_paths() -> list[Path]:
+    """Return only posts with a definite Telegram API failure (never uncertain sends)."""
+    init_publication_db()
+    with sqlite3.connect(generator.DB_PATH, timeout=30) as conn:
+        rows = conn.execute("""
+            SELECT p.image_path
+            FROM posts AS p
+            JOIN telegram_publications AS t ON t.post_id = p.id
+            WHERE t.state = 'failed'
+            ORDER BY p.id
+        """).fetchall()
+    return [Path(row[0]) for row in rows]
+
+
 def send_photo(post: dict[str, Any], token: str, chat_id: str,
                timeout: float = 45.0) -> int:
     image_path = Path(post["image_path"])
@@ -159,9 +172,7 @@ def publish_paths(paths: list[Path], token: str | None = None,
     token = (token if token is not None else BOT_TOKEN).strip()
     chat_id = (chat_id if chat_id is not None else CHAT_ID).strip()
     if not token or not chat_id:
-        raise ValueError(
-            "Для публикации задайте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID."
-        )
+        raise ValueError("Для публикации задайте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID.")
     init_publication_db()
     published = skipped = 0
     for image_path in paths:
@@ -181,8 +192,8 @@ def publish_paths(paths: list[Path], token: str | None = None,
             skipped += 1
             continue
 
-        # Persist intent before network I/O. If the connection drops after Telegram
-        # accepted the photo, the 'publishing' state prevents accidental duplicates.
+        # A timed-out request may have been accepted by Telegram. Persisting intent
+        # first makes a crash visible and prevents an unsafe automatic duplicate.
         _set_publication(post_id, "publishing")
         try:
             message_id = send_photo(post, token, chat_id)
@@ -207,19 +218,26 @@ def main() -> int:
     parser.add_argument("--prompt", default="задай интересные факты", help="тема для фактов")
     parser.add_argument("--count", type=int, default=1, help="сколько постов создать и опубликовать")
     parser.add_argument("--style", default="random", choices=["random", *generator.STYLE_FUNCS])
-    parser.add_argument("--retry-failed", action="store_true", help="повторить публикацию с явным ответом об ошибке")
+    parser.add_argument("--retry-failed", action="store_true", help="повторить ранее неудачные публикации без новой генерации")
     args = parser.parse_args()
-    if not 1 <= args.count <= generator.MAX_BATCH_COUNT:
+    if not args.retry_failed and not 1 <= args.count <= generator.MAX_BATCH_COUNT:
         parser.error(f"--count должен быть от 1 до {generator.MAX_BATCH_COUNT}")
     if not BOT_TOKEN or not CHAT_ID:
         parser.error("Задайте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID до запуска.")
 
-    paths = generator.run_batch(args.prompt, args.count, args.style)
-    if not paths:
-        logger.error("Не создано ни одной карточки; публикация не выполнялась.")
-        return 1
-    published, skipped = publish_paths(paths, retry_failed=args.retry_failed)
-    logger.info("Итог: опубликовано %s, пропущено %s из %s", published, skipped, len(paths))
+    if args.retry_failed:
+        paths = failed_image_paths()
+        if not paths:
+            logger.info("Нет публикаций с подтверждённой ошибкой для повтора.")
+            return 0
+        published, skipped = publish_paths(paths, retry_failed=True)
+    else:
+        paths = generator.run_batch(args.prompt, args.count, args.style)
+        if not paths:
+            logger.error("Не создано ни одной карточки; публикация не выполнялась.")
+            return 1
+        published, skipped = publish_paths(paths)
+    logger.info("Итог: опубликовано %s, пропущено %s", published, skipped)
     return 0 if published == len(paths) else 1
 
 
