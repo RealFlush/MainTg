@@ -151,9 +151,9 @@ class PersistenceTests(unittest.TestCase):
 
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
-                "SELECT title, sources_json, quality_status FROM posts"
+                "SELECT title, sources_json, quality_status, review_path FROM posts"
             ).fetchone()
-        self.assertEqual(row, ("Старый факт", "[]", "needs_review"))
+        self.assertEqual(row, ("Старый факт", "[]", "needs_review", ""))
 
     def test_rejects_excessive_batch_size(self):
         with self.assertRaisesRegex(ValueError, "от 1 до"):
