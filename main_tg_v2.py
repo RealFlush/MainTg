@@ -17,7 +17,7 @@ from pathlib import Path
 import httpx
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from fact_quality import extract_grounding_sources, find_near_duplicate, has_independent_sources
+from fact_quality import (extract_grounding_sources, find_near_duplicate, has_grounding_support, has_independent_sources)
 
 DB_PATH = Path(os.getenv("DB_PATH", "facts.sqlite"))
 OUT_DIR = Path(os.getenv("OUT_DIR", "cards_out"))
@@ -526,6 +526,8 @@ def generate_fact(user_prompt: str) -> dict:
         try:
             parsed = json.loads(clean_json_text(raw))
             fact = validate_fact(parsed)
+            if not has_grounding_support(data):
+                raise ValueError("Gemini не вернул привязанные к тексту ссылки Google Search.")
             sources = extract_grounding_sources(data)
             if not has_independent_sources(sources, MIN_GROUNDING_SOURCES):
                 raise ValueError(
