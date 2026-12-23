@@ -559,6 +559,7 @@ def generate_fact(user_prompt: str) -> dict:
 
 def write_review_page(path: Path, fact: dict, sources: list[dict]) -> None:
     """Write an offline review page with source links and Google's search suggestions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     title = html_lib.escape(fact.get("title", "Черновик"))
     body = html_lib.escape(fact.get("body", ""))
     queries = fact.get("_search_queries", [])
