@@ -70,6 +70,15 @@ def extract_grounding_sources(response: dict) -> list[dict]:
         return []
     metadata = candidates[0].get("groundingMetadata") or {}
     chunks = metadata.get("groundingChunks") or []
+    supports = metadata.get("groundingSupports") or []
+    supported_indices = {
+        index
+        for support in supports
+        for index in (support.get("groundingChunkIndices") or [])
+        if isinstance(index, int)
+    }
+    if supported_indices:
+        chunks = [chunk for index, chunk in enumerate(chunks) if index in supported_indices]
     sources = []
     seen = set()
     for chunk in chunks:
@@ -91,3 +100,14 @@ def has_independent_sources(sources: list[dict], minimum: int = 2) -> bool:
     domains = {source.get("domain", "").lower().removeprefix("www.")
                for source in sources if source.get("domain")}
     return len(domains) >= minimum
+
+
+def has_grounding_support(response: dict) -> bool:
+    candidates = response.get("candidates") or []
+    if not candidates:
+        return False
+    metadata = candidates[0].get("groundingMetadata") or {}
+    return any(
+        support.get("groundingChunkIndices")
+        for support in (metadata.get("groundingSupports") or [])
+    )
