@@ -105,7 +105,7 @@ class PersistenceTests(unittest.TestCase):
             row = conn.execute("SELECT id, image_path, status FROM posts").fetchone()
         self.assertEqual(row[0], 1)
         self.assertEqual(row[1], str(created[0]))
-        self.assertEqual(row[2], "draft_local")
+        self.assertEqual(row[2], "needs_review")
 
     def test_rolls_back_post_if_image_render_fails(self):
         with patch.object(main_tg_v2, "DB_PATH", self.db_path), \
