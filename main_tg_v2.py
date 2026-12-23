@@ -692,6 +692,7 @@ def run_batch(prompt: str, count: int, style: str) -> list[Path]:
                     img_path.unlink(missing_ok=True)
                     if review_path is not None:
                         review_path.unlink(missing_ok=True)
+                        review_path.with_name(review_path.stem + ".tmp" + review_path.suffix).unlink(missing_ok=True)
                     raise
             created.append(img_path)
             print("=" * 60)
@@ -711,6 +712,7 @@ def run_batch(prompt: str, count: int, style: str) -> list[Path]:
                 img_path.with_name(img_path.stem + ".tmp" + img_path.suffix).unlink(missing_ok=True)
             if review_path is not None:
                 review_path.unlink(missing_ok=True)
+                review_path.with_name(review_path.stem + ".tmp" + review_path.suffix).unlink(missing_ok=True)
             logger.exception("[%s/%s] Ошибка сохранения поста", i, count)
             print(f"[{i}/{count}] Ошибка сохранения: {e}")
         if i < count:
