@@ -641,6 +641,10 @@ def run_batch(prompt: str, count: int, style: str) -> list[Path]:
             print(f"Плашки:    [{top_label}] / [{bottom_label}]")
             print(f"Акцент:    {highlight}")
             print(f"Текст ({len(body)} симв.):\n{body}")
+            print(f"Статус проверки: {fact.get('_quality_status', 'needs_review')} — требуется редакторская проверка")
+            for source in sources:
+                print(f"Источник: {source.get('title') or source.get('domain')} — {source['url']}")
+
         except Exception as e:
             if img_path is not None:
                 img_path.unlink(missing_ok=True)
