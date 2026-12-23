@@ -2,6 +2,7 @@
 """Генератор фактов и креативных карточек для Telegram-канала."""
 import argparse
 import json
+import html as html_lib
 import logging
 import math
 import os
@@ -16,6 +17,8 @@ from pathlib import Path
 
 import httpx
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+from fact_quality import (extract_grounding_sources, extract_search_entry_point, extract_search_queries, find_near_duplicate, has_grounding_support, has_independent_sources)
 
 DB_PATH = Path(os.getenv("DB_PATH", "facts.sqlite"))
 OUT_DIR = Path(os.getenv("OUT_DIR", "cards_out"))
@@ -36,6 +39,8 @@ MAX_PROMPT_LENGTH = 500
 MIN_BODY_LENGTH = 450
 MAX_BODY_LENGTH = 650
 GENERATION_ATTEMPTS = 2
+MIN_GROUNDING_SOURCES = 2
+DUPLICATE_CHECK_LIMIT = 250
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -310,9 +315,19 @@ def init_db():
                 raw_json TEXT,
                 image_path TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'draft_local',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                sources_json TEXT NOT NULL DEFAULT '[]',
+                quality_status TEXT NOT NULL DEFAULT 'needs_review',
+                review_path TEXT NOT NULL DEFAULT ''
             )
         """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(posts)")}
+        if "sources_json" not in columns:
+            conn.execute("ALTER TABLE posts ADD COLUMN sources_json TEXT NOT NULL DEFAULT '[]'")
+        if "quality_status" not in columns:
+            conn.execute("ALTER TABLE posts ADD COLUMN quality_status TEXT NOT NULL DEFAULT 'needs_review'")
+        if "review_path" not in columns:
+            conn.execute("ALTER TABLE posts ADD COLUMN review_path TEXT NOT NULL DEFAULT ''")
 
 
 def get_used_titles(limit: int = 50) -> list[str]:
@@ -481,6 +496,8 @@ def generate_fact(user_prompt: str) -> dict:
     system_instruction = (
         "Ты редактор Telegram-канала с редкими, точными и увлекательными фактами. "
         "Не выдумывай сведения, даты, числа и источники. Если не уверен в факте, выбери другой. "
+        "Используй Google Search для проверки конкретных утверждений и отдавай предпочтение "
+        "официальным, научным и первичным источникам. Не считай поисковый сниппет доказательством. "
         "Отвечай строго валидным JSON без markdown-блоков и лишнего текста."
     )
     feedback = ""
@@ -489,6 +506,8 @@ def generate_fact(user_prompt: str) -> dict:
         prompt = f"""
 Тема: {json.dumps(user_prompt, ensure_ascii=False)}.
 Дай ОДИН редкий, достоверный и интересный факт на русском языке. Без выдуманных фактов и кликбейта.
+Проверь ключевые утверждения через Google Search. Выбери факт, для которого нашлись как минимум
+два независимых источника с подтверждающей информацией. Если такого факта нет, выбери другой.
 Не повторяй заголовки из списка: {json.dumps(avoid_text, ensure_ascii=False)}.
 Не начинай текст штампами вроде «Знаете ли вы».
 {feedback}
@@ -503,14 +522,27 @@ def generate_fact(user_prompt: str) -> dict:
         payload = {
             "system_instruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.65, "responseMimeType": "application/json"},
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.35},
         }
         data = gemini_request(payload)
         raw = extract_candidate_text(data)
         try:
             parsed = json.loads(clean_json_text(raw))
             fact = validate_fact(parsed)
+            if not has_grounding_support(data):
+                raise ValueError("Gemini не вернул привязанные к тексту ссылки Google Search.")
+            sources = extract_grounding_sources(data)
+            if not has_independent_sources(sources, MIN_GROUNDING_SOURCES):
+                raise ValueError(
+                    f"Недостаточно независимых источников Google Search: найдено {len(sources)}, "
+                    f"нужно минимум {MIN_GROUNDING_SOURCES} разных домена."
+                )
             fact["_raw_text"] = raw
+            fact["_sources"] = sources
+            fact["_search_entry_point_html"] = extract_search_entry_point(data)
+            fact["_search_queries"] = extract_search_queries(data)
+            fact["_quality_status"] = "source_backed_ai_review"
             return fact
         except (json.JSONDecodeError, ValueError) as exc:
             last_validation_error = exc
@@ -523,6 +555,53 @@ def generate_fact(user_prompt: str) -> dict:
                 generation_attempt + 1, GENERATION_ATTEMPTS, exc,
             )
     raise ValueError(f"Gemini дважды вернул некорректный материал: {last_validation_error}") from last_validation_error
+
+
+def write_review_page(path: Path, fact: dict, sources: list[dict]) -> None:
+    """Write an offline review page with source links and Google's search suggestions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    title = html_lib.escape(fact.get("title", "Черновик"))
+    body = html_lib.escape(fact.get("body", ""))
+    queries = fact.get("_search_queries", [])
+    query_html = "".join(
+        f"<li>{html_lib.escape(str(query))}</li>" for query in queries
+    )
+    source_html = "".join(
+        "<li><a href=\"{url}\" target=\"_blank\" rel=\"noopener noreferrer\">{title}</a> "
+        "<small>{domain}</small></li>".format(
+            url=html_lib.escape(source["url"], quote=True),
+            title=html_lib.escape(source.get("title") or source.get("domain", "Источник")),
+            domain=html_lib.escape(source.get("domain", "")),
+        )
+        for source in sources
+    )
+    # Google supplies this fragment specifically for rendering Search suggestions.
+    search_suggestions = fact.get("_search_entry_point_html", "")
+    document = f"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Проверка факта: {title}</title>
+<style>
+body{{font:16px/1.6 system-ui,sans-serif;max-width:900px;margin:40px auto;padding:0 20px;color:#202124}}
+h1{{line-height:1.2}} li{{margin:10px 0}} small{{color:#666;margin-left:8px}}
+.notice{{padding:12px 16px;background:#fff7df;border-radius:8px}}
+</style>
+</head>
+<body>
+<p class="notice">Черновик требует ручной проверки. Наличие ссылок не подтверждает истинность утверждения.</p>
+<h1>{title}</h1>
+<p>{body}</p>
+<h2>Источники Gemini</h2>
+<ul>{source_html}</ul>
+<h2>Поисковые запросы</h2>
+<ul>{query_html}</ul>
+<h2>Google Search suggestions</h2>
+{search_suggestions}
+</body>
+</html>"""
+    path.write_text(document, encoding="utf-8")
 
 
 def open_file(path: Path):
@@ -555,26 +634,41 @@ def run_batch(prompt: str, count: int, style: str) -> list[Path]:
         bottom_label = fact["bottom_label"]
         highlight = fact["card_highlight"] or title
         img_path: Path | None = None
+        review_path: Path | None = None
         try:
             with sqlite3.connect(DB_PATH, timeout=30) as conn:
                 conn.execute("PRAGMA busy_timeout = 30000")
                 conn.execute("BEGIN IMMEDIATE")
-                duplicate = conn.execute(
-                    "SELECT 1 FROM posts WHERE lower(trim(title)) = ? LIMIT 1",
-                    (title.lower(),),
-                ).fetchone()
+                recent_rows = conn.execute(
+                    """SELECT id, title, body FROM posts
+                       ORDER BY id DESC LIMIT ?""",
+                    (DUPLICATE_CHECK_LIMIT,),
+                ).fetchall()
+                recent_posts = [
+                    {"id": row[0], "title": row[1], "body": row[2]}
+                    for row in recent_rows
+                ]
+                duplicate = find_near_duplicate(
+                    {"title": title, "body": body}, recent_posts
+                )
                 if duplicate:
-                    logger.info("Пропущен точный дубль заголовка: %s", title)
-                    print(f"[{i}/{count}] Пропущен дубль: {title}")
+                    logger.info(
+                        "Пропущен похожий материал: %s (совпадение заголовка %.2f, текста %.2f)",
+                        title, duplicate["title_score"], duplicate["body_score"],
+                    )
+                    print(f"[{i}/{count}] Возможно, повторяет пост #{duplicate['id']}: {duplicate['title']}")
                     continue
+                sources = fact.get("_sources", [])
                 cursor = conn.execute(
                     """INSERT INTO posts
                        (title, body, top_label, bottom_label, highlight, theme_name,
-                        raw_json, image_path, status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft_local', ?)""",
+                        raw_json, image_path, status, created_at, sources_json, quality_status, review_path)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'needs_review', ?, ?, ?, ?)""",
                     (
                         title, body, top_label, bottom_label, highlight, "",
                         fact["_raw_text"], "pending", datetime.now(timezone.utc).isoformat(),
+                        json.dumps(sources, ensure_ascii=False),
+                        fact.get("_quality_status", "needs_review"), "pending",
                     ),
                 )
                 post_id = cursor.lastrowid
@@ -586,13 +680,20 @@ def run_batch(prompt: str, count: int, style: str) -> list[Path]:
                 try:
                     render_card(temp_path, top_label, bottom_label, highlight, pal, chosen, seed=post_id)
                     os.replace(temp_path, img_path)
+                    review_path = img_path.with_suffix(".review.html")
+                    review_tmp_path = review_path.with_name(review_path.stem + ".tmp" + review_path.suffix)
+                    write_review_page(review_tmp_path, fact, sources)
+                    os.replace(review_tmp_path, review_path)
                     conn.execute(
-                        "UPDATE posts SET theme_name = ?, image_path = ? WHERE id = ?",
-                        (f"{pal['name']}/{chosen}", str(img_path), post_id),
+                        "UPDATE posts SET theme_name = ?, image_path = ?, review_path = ? WHERE id = ?",
+                        (f"{pal['name']}/{chosen}", str(img_path), str(review_path), post_id),
                     )
                 except Exception:
                     temp_path.unlink(missing_ok=True)
                     img_path.unlink(missing_ok=True)
+                    if review_path is not None:
+                        review_path.unlink(missing_ok=True)
+                        review_path.with_name(review_path.stem + ".tmp" + review_path.suffix).unlink(missing_ok=True)
                     raise
             created.append(img_path)
             print("=" * 60)
@@ -601,10 +702,18 @@ def run_batch(prompt: str, count: int, style: str) -> list[Path]:
             print(f"Плашки:    [{top_label}] / [{bottom_label}]")
             print(f"Акцент:    {highlight}")
             print(f"Текст ({len(body)} симв.):\n{body}")
+            print(f"Статус проверки: {fact.get('_quality_status', 'needs_review')} — требуется редакторская проверка")
+            print(f"Страница проверки: {review_path}")
+            for source in sources:
+                print(f"Источник: {source.get('title') or source.get('domain')} — {source['url']}")
+
         except Exception as e:
             if img_path is not None:
                 img_path.unlink(missing_ok=True)
                 img_path.with_name(img_path.stem + ".tmp" + img_path.suffix).unlink(missing_ok=True)
+            if review_path is not None:
+                review_path.unlink(missing_ok=True)
+                review_path.with_name(review_path.stem + ".tmp" + review_path.suffix).unlink(missing_ok=True)
             logger.exception("[%s/%s] Ошибка сохранения поста", i, count)
             print(f"[{i}/{count}] Ошибка сохранения: {e}")
         if i < count:
@@ -654,6 +763,9 @@ def main():
     if args.open:
         for path in created:
             open_file(path)
+            review_page = path.with_suffix(".review.html")
+            if review_page.is_file():
+                open_file(review_page)
 
 
 if __name__ == "__main__":
