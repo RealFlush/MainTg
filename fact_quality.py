@@ -9,8 +9,8 @@ from urllib.parse import urlparse
 
 def normalize_text(value: str) -> str:
     value = unicodedata.normalize("NFKC", str(value or "")).casefold()
-    value = re.sub(r"https?://\\S+", " ", value)
-    value = re.sub(r"[^\\w\\s]", " ", value, flags=re.UNICODE)
+    value = re.sub(r"https?://\S+", " ", value)
+    value = re.sub(r"[^\w\s]", " ", value, flags=re.UNICODE)
     return " ".join(value.split())
 
 
@@ -20,7 +20,7 @@ def _tokens(value: str) -> set[str]:
 
 def _char_ngrams(value: str, n: int = 4) -> set[str]:
     compact = normalize_text(value)
-    compact = re.sub(r"\\s+", " ", compact)
+    compact = re.sub(r"\s+", " ", compact)
     if len(compact) < n:
         return {compact} if compact else set()
     return {compact[i:i + n] for i in range(len(compact) - n + 1)}
