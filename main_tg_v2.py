@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""Генератор фактов и креативных карточек для Telegram-канала.
-
-Тексты: Gemini API (бесплатный тариф, ключ в GEMINI_API_KEY).
-Карточки: полностью локально через Pillow, без платных сервисов.
-Фон процедурный: 5 стилей (аврора, фигуры, волны, точки, созвездия),
-5 палитр, зернистость и виньетка, крупная типографика с акцентной строкой.
-
-Примеры:
-  python main_tg_v2.py --count 3 --open
-  python main_tg_v2.py --demo --style aurora       # только карточки, без API
-"""
+"""Генератор фактов и креативных карточек для Telegram-канала."""
 import argparse
 import json
+import logging
 import math
 import os
 import random
@@ -20,6 +11,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
@@ -27,8 +19,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 DB_PATH = Path(os.getenv("DB_PATH", "facts.sqlite"))
 OUT_DIR = Path(os.getenv("OUT_DIR", "cards_out"))
-CHANNEL_NAME = os.getenv("CHANNEL_NAME", "")  # например "@my_channel", пусто = не показывать
-
+CHANNEL_NAME = os.getenv("CHANNEL_NAME", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODELS = [
     m.strip()
@@ -40,8 +31,17 @@ GEMINI_MODELS = [
 ]
 
 W, H = 1200, 675
+MAX_BATCH_COUNT = 20
+MAX_PROMPT_LENGTH = 500
+MIN_BODY_LENGTH = 450
+MAX_BODY_LENGTH = 650
+GENERATION_ATTEMPTS = 2
 
-# ---------------------------------------------------------------- шрифты
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("main_tg")
 
 BOLD_FONTS = [
     os.getenv("FONT_BOLD", ""),
@@ -81,59 +81,40 @@ def get_font(size: int, bold: bool = True):
     return _font_cache[key]
 
 
-# ---------------------------------------------------------------- палитры
-
 PALETTES = [
-    {
-        "name": "night_aurora",
-        "bg_top": (8, 12, 30), "bg_bot": (30, 16, 70),
-        "accents": [(56, 189, 248), (168, 85, 247), (244, 114, 182)],
-        "accent": (250, 204, 21), "ink": (255, 255, 255),
-        "pill_bg": (15, 23, 42, 225), "pill_fg": (250, 204, 21),
-    },
-    {
-        "name": "deep_teal",
-        "bg_top": (5, 38, 42), "bg_bot": (12, 78, 72),
-        "accents": [(45, 212, 191), (134, 239, 172), (14, 165, 233)],
-        "accent": (94, 234, 212), "ink": (240, 253, 250),
-        "pill_bg": (240, 253, 250, 235), "pill_fg": (5, 38, 42),
-    },
-    {
-        "name": "sunset_rose",
-        "bg_top": (46, 16, 60), "bg_bot": (136, 19, 55),
-        "accents": [(251, 113, 133), (251, 146, 60), (253, 224, 71)],
-        "accent": (253, 224, 71), "ink": (255, 255, 255),
-        "pill_bg": (255, 255, 255, 235), "pill_fg": (136, 19, 55),
-    },
-    {
-        "name": "forest_lime",
-        "bg_top": (4, 28, 18), "bg_bot": (22, 84, 48),
-        "accents": [(190, 242, 100), (52, 211, 153), (250, 250, 229)],
-        "accent": (190, 242, 100), "ink": (250, 250, 245),
-        "pill_bg": (4, 28, 18, 230), "pill_fg": (190, 242, 100),
-    },
-    {
-        "name": "paper_ink",  # светлая тема для разнообразия
-        "bg_top": (251, 246, 236), "bg_bot": (238, 216, 186),
-        "accents": [(234, 88, 12), (30, 64, 175), (22, 163, 74)],
-        "accent": (234, 88, 12), "ink": (28, 25, 23),
-        "pill_bg": (28, 25, 23, 235), "pill_fg": (251, 246, 236),
-    },
+    {"name": "night_aurora", "bg_top": (8, 12, 30), "bg_bot": (30, 16, 70),
+     "accents": [(56, 189, 248), (168, 85, 247), (244, 114, 182)],
+     "accent": (250, 204, 21), "ink": (255, 255, 255),
+     "pill_bg": (15, 23, 42, 225), "pill_fg": (250, 204, 21)},
+    {"name": "deep_teal", "bg_top": (5, 38, 42), "bg_bot": (12, 78, 72),
+     "accents": [(45, 212, 191), (134, 239, 172), (14, 165, 233)],
+     "accent": (94, 234, 212), "ink": (240, 253, 250),
+     "pill_bg": (240, 253, 250, 235), "pill_fg": (5, 38, 42)},
+    {"name": "sunset_rose", "bg_top": (46, 16, 60), "bg_bot": (136, 19, 55),
+     "accents": [(251, 113, 133), (251, 146, 60), (253, 224, 71)],
+     "accent": (253, 224, 71), "ink": (255, 255, 255),
+     "pill_bg": (255, 255, 255, 235), "pill_fg": (136, 19, 55)},
+    {"name": "forest_lime", "bg_top": (4, 28, 18), "bg_bot": (22, 84, 48),
+     "accents": [(190, 242, 100), (52, 211, 153), (250, 250, 229)],
+     "accent": (190, 242, 100), "ink": (250, 250, 245),
+     "pill_bg": (4, 28, 18, 230), "pill_fg": (190, 242, 100)},
+    {"name": "paper_ink", "bg_top": (251, 246, 236), "bg_bot": (238, 216, 186),
+     "accents": [(234, 88, 12), (30, 64, 175), (22, 163, 74)],
+     "accent": (234, 88, 12), "ink": (28, 25, 23),
+     "pill_bg": (28, 25, 23, 235), "pill_fg": (251, 246, 236)},
 ]
 
-# ---------------------------------------------------------------- фоны
 
 def gradient(c_top, c_bot):
-    mask = Image.linear_gradient("L").resize((W, H))  # 0 сверху, 255 снизу
+    mask = Image.linear_gradient("L").resize((W, H))
     top = Image.new("RGB", (W, H), c_top)
     bot = Image.new("RGB", (W, H), c_bot)
     return Image.composite(bot, top, mask)
 
 
 def bg_aurora(rng, pal):
-    """Размытые цветные световые пятна, как северное сияние."""
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    falloff = ImageOps.invert(Image.radial_gradient("L"))  # 255 в центре
+    falloff = ImageOps.invert(Image.radial_gradient("L"))
     for _ in range(rng.randint(4, 6)):
         r = rng.randint(260, 520)
         alpha = rng.randint(120, 210)
@@ -143,13 +124,12 @@ def bg_aurora(rng, pal):
         solid = Image.new("RGBA", (2 * r, 2 * r), color + (255,))
         solid.putalpha(mask)
         blob = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        blob.paste(solid, (cx - r, cy - r))  # paste обрезает по краям канваса
+        blob.paste(solid, (cx - r, cy - r))
         canvas = Image.alpha_composite(canvas, blob)
     return canvas.filter(ImageFilter.GaussianBlur(24))
 
 
 def bg_shapes(rng, pal):
-    """Полупрозрачные круги, кольца, треугольники и шестиугольники."""
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
     for _ in range(rng.randint(14, 22)):
@@ -173,7 +153,6 @@ def bg_shapes(rng, pal):
 
 
 def bg_waves(rng, pal):
-    """Наложенные синусоидальные линии, похожие на топографическую карту."""
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
     n = rng.randint(14, 22)
@@ -192,7 +171,6 @@ def bg_waves(rng, pal):
 
 
 def bg_dots(rng, pal):
-    """Полутоновая сетка точек: в центре крупнее, к краям исчезает."""
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
     step = rng.choice([34, 42, 50])
@@ -209,7 +187,6 @@ def bg_dots(rng, pal):
 
 
 def bg_stars(rng, pal):
-    """Созвездия: точки, соединённые линиями, если они близко."""
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
     pts = [(rng.uniform(0, W), rng.uniform(0, H)) for _ in range(rng.randint(45, 70))]
@@ -226,11 +203,8 @@ def bg_stars(rng, pal):
 
 
 STYLE_FUNCS = {
-    "aurora": bg_aurora,
-    "shapes": bg_shapes,
-    "waves": bg_waves,
-    "dots": bg_dots,
-    "stars": bg_stars,
+    "aurora": bg_aurora, "shapes": bg_shapes, "waves": bg_waves,
+    "dots": bg_dots, "stars": bg_stars,
 }
 
 
@@ -238,20 +212,14 @@ def compose_background(seed: int, pal: dict, style: str) -> Image.Image:
     rng = random.Random(seed * 7919 + 1)
     base = gradient(pal["bg_top"], pal["bg_bot"]).convert("RGBA")
     img = Image.alpha_composite(base, STYLE_FUNCS[style](rng, pal))
-
-    # виньетка: края темнее центра
     vignette = Image.radial_gradient("L").resize((W, H)).point(lambda v: int(v * 0.6))
     shade = Image.new("RGBA", (W, H), (0, 0, 0, 255))
     shade.putalpha(vignette)
     img = Image.alpha_composite(img, shade)
-
-    # лёгкая зернистость
     grain = Image.effect_noise((W, H), 40).convert("RGBA")
     grain.putalpha(Image.new("L", (W, H), 14))
     return Image.alpha_composite(img, grain)
 
-
-# ---------------------------------------------------------------- текст карточки
 
 def wrap_text(d, text, font, max_w):
     words = text.split()
@@ -297,23 +265,17 @@ def render_card(out_path: Path, top_label: str, bottom_label: str, highlight: st
     img = compose_background(seed, pal, style)
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
-
     light_theme = sum(pal["ink"]) < 400
     outline = (255, 255, 255, 200) if light_theme else (0, 0, 0, 160)
     accent = pal["accent"] + (255,)
-
-    # тонкая рамка и большая декоративная кавычка
     d.rounded_rectangle([24, 24, W - 24, H - 24], radius=28, outline=pal["accent"] + (90,), width=2)
     d.text((56, -30), "\u201C", font=get_font(300), fill=pal["accent"] + (90,))
-
     draw_pill(d, top_label, 44, pal)
     draw_pill(d, bottom_label, int(H * 0.80), pal)
-
     hero = (highlight or "").strip()
     font, lines, line_h = fit_hero(d, hero, W - 200, int(H * 0.44))
     block_h = len(lines) * line_h
     top = (H - block_h) // 2 - 10
-
     last_base = top
     for i, line in enumerate(lines):
         base_y = top + i * line_h + int(line_h * 0.8)
@@ -323,23 +285,19 @@ def render_card(out_path: Path, top_label: str, bottom_label: str, highlight: st
         d.text((W // 2 + 4, base_y + 6), line, font=font, anchor="ms", fill=(0, 0, 0, 110))
         d.text((W // 2, base_y), line, font=font, anchor="ms", fill=color,
                stroke_width=3, stroke_fill=outline)
-
-    # акцентная черта под текстом
     bar_y = last_base + 22
     d.rounded_rectangle([W // 2 - 70, bar_y, W // 2 + 70, bar_y + 8], radius=4, fill=accent)
-
     if CHANNEL_NAME:
         d.text((W - 60, H - 52), CHANNEL_NAME, font=get_font(22, bold=False),
                anchor="rs", fill=pal["ink"] + (200,))
-
     out = Image.alpha_composite(img, overlay).convert("RGB")
     out.save(out_path, format="JPEG", quality=93, optimize=True)
 
 
-# ---------------------------------------------------------------- БД
-
 def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -358,89 +316,214 @@ def init_db():
 
 
 def get_used_titles(limit: int = 50) -> list[str]:
-    with sqlite3.connect(DB_PATH) as conn:
+    limit = max(1, min(int(limit), 500))
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
         rows = conn.execute(
             "SELECT title FROM posts ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
     return [r[0] for r in rows]
 
 
-# ---------------------------------------------------------------- Gemini
-
 def clean_json_text(raw: str) -> str:
-    txt = raw.strip()
-    if txt.startswith("```"):
+    txt = str(raw or "").strip().lstrip("\ufeff")
+    fence = chr(96) * 3
+    if txt.startswith(fence):
         lines = txt.splitlines()
-        if lines and lines[0].startswith("```"):
+        if lines and lines[0].strip().lower() in (fence, fence + "json", fence + "javascript"):
             lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
+        if lines and lines[-1].strip() == fence:
             lines = lines[:-1]
         txt = "\n".join(lines).strip()
     return txt
 
 
+def extract_retry_after(response: httpx.Response, fallback: float) -> float:
+    value = response.headers.get("Retry-After")
+    if not value:
+        return fallback
+    try:
+        return max(0.0, min(float(value), 120.0))
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(value)
+            return max(0.0, min((dt - datetime.now(dt.tzinfo)).total_seconds(), 120.0))
+        except (TypeError, ValueError, OverflowError):
+            return fallback
+
+
 def gemini_request(payload: dict) -> dict:
     if not GEMINI_API_KEY:
         raise ValueError("Не задан GEMINI_API_KEY (переменная окружения).")
+    if not GEMINI_MODELS:
+        raise ValueError("Список GEMINI_MODELS пуст. Укажите хотя бы одну модель.")
     last_err: Exception | None = None
-    with httpx.Client(timeout=40.0) as client:
+    timeout = httpx.Timeout(connect=10.0, read=45.0, write=20.0, pool=10.0)
+    headers = {"x-goog-api-key": GEMINI_API_KEY}
+    with httpx.Client(timeout=timeout, headers=headers) as client:
         for model in GEMINI_MODELS:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             for attempt in range(3):
-                resp = client.post(url, params={"key": GEMINI_API_KEY}, json=payload)
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    wait = 5 * 2 ** attempt
-                    print(f"[{model} | {resp.status_code}] повтор через {wait} с")
-                    last_err = RuntimeError(f"{model}: HTTP {resp.status_code}")
+                try:
+                    resp = client.post(url, json=payload)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_err = exc
+                    if attempt == 2:
+                        logger.warning("Сетевая ошибка Gemini для %s: %s", model, exc)
+                        break
+                    wait = min(5 * (2 ** attempt) + random.uniform(0, 1.5), 60)
+                    logger.warning("Сетевая ошибка Gemini (%s); повтор через %.1f с", model, wait)
                     time.sleep(wait)
                     continue
-                if resp.status_code == 404:
-                    print(f"[{model}] модель недоступна, пробую следующую")
-                    last_err = RuntimeError(f"{model}: HTTP 404")
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    last_err = RuntimeError(f"{model}: HTTP {resp.status_code}")
+                    if attempt == 2:
+                        logger.warning("Gemini %s вернул HTTP %s; перехожу к следующей модели", model, resp.status_code)
+                        break
+                    fallback = min(5 * (2 ** attempt) + random.uniform(0, 1.5), 60)
+                    wait = extract_retry_after(resp, fallback)
+                    logger.warning("Gemini %s вернул HTTP %s; повтор через %.1f с", model, resp.status_code, wait)
+                    time.sleep(wait)
+                    continue
+                if resp.status_code in (404, 410):
+                    last_err = RuntimeError(f"{model}: HTTP {resp.status_code} — модель недоступна")
+                    logger.warning("Модель Gemini %s недоступна; пробую следующую", model)
                     break
-                resp.raise_for_status()
-                return resp.json()
-    raise RuntimeError("Все модели недоступны или вернули ошибку.") from last_err
+                if resp.is_error:
+                    detail = ""
+                    try:
+                        detail = resp.json().get("error", {}).get("message", "")
+                    except (ValueError, AttributeError):
+                        detail = resp.text[:500]
+                    raise RuntimeError(f"Gemini HTTP {resp.status_code}: {detail or resp.reason_phrase}")
+                try:
+                    return resp.json()
+                except ValueError as exc:
+                    raise RuntimeError("Gemini вернул ответ, который не является JSON.") from exc
+    raise RuntimeError("Не удалось получить ответ ни от одной модели Gemini.") from last_err
+
+
+def extract_candidate_text(data: dict) -> str:
+    if not isinstance(data, dict):
+        raise ValueError("Некорректный формат ответа Gemini: ожидался объект JSON.")
+    prompt_feedback = data.get("promptFeedback") or {}
+    if prompt_feedback.get("blockReason"):
+        raise ValueError(f"Запрос заблокирован фильтром Gemini: {prompt_feedback['blockReason']}")
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise ValueError("Gemini не вернул candidates: возможно, ответ заблокирован или исчерпан лимит.")
+    candidate = candidates[0]
+    finish_reason = candidate.get("finishReason")
+    if finish_reason and finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+        raise ValueError(f"Генерация Gemini завершилась нештатно: {finish_reason}")
+    parts = (candidate.get("content") or {}).get("parts") or []
+    text_parts = [part.get("text", "") for part in parts if isinstance(part, dict)]
+    raw = "\n".join(part for part in text_parts if part).strip()
+    if not raw:
+        raise ValueError("Gemini вернул пустой текст генерации.")
+    return raw
+
+
+def validate_fact(fact: dict) -> dict:
+    if not isinstance(fact, dict):
+        raise ValueError("Ответ Gemini должен быть JSON-объектом.")
+
+    def required_text(key: str, max_length: int) -> str:
+        value = fact.get(key)
+        if not isinstance(value, str):
+            raise ValueError(f"Поле {key!r} должно быть строкой.")
+        value = " ".join(value.split()).strip()
+        if not value:
+            raise ValueError(f"Поле {key!r} не должно быть пустым.")
+        if len(value) > max_length:
+            raise ValueError(f"Поле {key!r} слишком длинное: {len(value)} символов (максимум {max_length}).")
+        return value
+
+    title = required_text("title", 140)
+    body = required_text("body", MAX_BODY_LENGTH)
+    if len(body) < MIN_BODY_LENGTH:
+        raise ValueError(f"Текст факта слишком короткий: {len(body)} символов, минимум {MIN_BODY_LENGTH}.")
+    if len(title.split()) > 7:
+        raise ValueError("Заголовок должен содержать не более 7 слов.")
+
+    def optional_label(key: str, default: str, max_words: int = 3) -> str:
+        value = fact.get(key, default)
+        if value is None:
+            value = default
+        if not isinstance(value, str):
+            raise ValueError(f"Поле {key!r} должно быть строкой.")
+        value = " ".join(value.split()).strip()
+        if len(value) > 48 or len(value.split()) > max_words:
+            raise ValueError(f"Поле {key!r} должно содержать не более {max_words} слов и 48 символов.")
+        return value
+
+    top_label = optional_label("top_label", "ИНТЕРЕСНЫЙ ФАКТ")
+    bottom_label = optional_label("bottom_label", "УДИВИТЕЛЬНОЕ РЯДОМ")
+    highlight = optional_label("card_highlight", title, max_words=5)
+    if len(highlight) > 80:
+        raise ValueError("Поле 'card_highlight' слишком длинное (максимум 80 символов).")
+    return {
+        "title": title,
+        "body": body,
+        "top_label": top_label,
+        "bottom_label": bottom_label,
+        "card_highlight": highlight,
+    }
 
 
 def generate_fact(user_prompt: str) -> dict:
+    user_prompt = " ".join(str(user_prompt or "").split()).strip()
+    if not user_prompt:
+        raise ValueError("Тема генерации не должна быть пустой.")
+    if len(user_prompt) > MAX_PROMPT_LENGTH:
+        raise ValueError(f"Тема слишком длинная: максимум {MAX_PROMPT_LENGTH} символов.")
     used = get_used_titles(50)
-    avoid_text = ", ".join(used) if used else "пока нет"
-
+    avoid_text = "; ".join(used) if used else "пока нет"
     system_instruction = (
         "Ты редактор Telegram-канала с редкими, точными и увлекательными фактами. "
+        "Не выдумывай сведения, даты, числа и источники. Если не уверен в факте, выбери другой. "
         "Отвечай строго валидным JSON без markdown-блоков и лишнего текста."
     )
-    prompt = f"""
-Запрос: "{user_prompt}".
+    feedback = ""
+    last_validation_error = None
+    for generation_attempt in range(GENERATION_ATTEMPTS):
+        prompt = f"""
+Тема: {json.dumps(user_prompt, ensure_ascii=False)}.
 Дай ОДИН редкий, достоверный и интересный факт на русском языке. Без выдуманных фактов и кликбейта.
-Не повторяй темы и заголовки из списка: {avoid_text}.
+Не повторяй заголовки из списка: {json.dumps(avoid_text, ensure_ascii=False)}.
 Не начинай текст штампами вроде «Знаете ли вы».
+{feedback}
 
 Верни JSON с ключами:
-- "title": заголовок поста (до 7 слов)
+- "title": заголовок поста (до 7 слов, максимум 140 символов)
 - "body": текст факта (450-650 символов), живым языком, без воды
 - "top_label": короткая верхняя плашка (1-3 слова)
 - "bottom_label": короткая нижняя плашка (1-3 слова)
-- "card_highlight": яркая фраза-крючок для центра карточки (2-5 слов, без точки в конце)
+- "card_highlight": яркая фраза-крючок для центра карточки (2-5 слов, максимум 80 символов)
 """.strip()
+        payload = {
+            "system_instruction": {"parts": [{"text": system_instruction}]},
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.65, "responseMimeType": "application/json"},
+        }
+        data = gemini_request(payload)
+        raw = extract_candidate_text(data)
+        try:
+            parsed = json.loads(clean_json_text(raw))
+            fact = validate_fact(parsed)
+            fact["_raw_text"] = raw
+            return fact
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_validation_error = exc
+            feedback = (
+                "Предыдущий ответ не прошёл проверку: " + str(exc) + ". "
+                "Исправь формат и ограничения. Верни только корректный JSON."
+            )
+            logger.warning(
+                "Ответ Gemini не прошёл валидацию (%s/%s): %s",
+                generation_attempt + 1, GENERATION_ATTEMPTS, exc,
+            )
+    raise ValueError(f"Gemini дважды вернул некорректный материал: {last_validation_error}") from last_validation_error
 
-    payload = {
-        "system_instruction": {"parts": [{"text": system_instruction}]},
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.9, "responseMimeType": "application/json"},
-    }
-    data = gemini_request(payload)
-    raw = data["candidates"][0]["content"]["parts"][0]["text"]
-    fact = json.loads(clean_json_text(raw))
-    for key in ("title", "body"):
-        if not str(fact.get(key, "")).strip():
-            raise ValueError(f"В ответе нет поля {key!r}")
-    fact["_raw_text"] = raw
-    return fact
-
-
-# ---------------------------------------------------------------- запуск
 
 def open_file(path: Path):
     if sys.platform == "win32":
@@ -452,57 +535,78 @@ def open_file(path: Path):
 
 
 def run_batch(prompt: str, count: int, style: str) -> list[Path]:
+    if not 1 <= count <= MAX_BATCH_COUNT:
+        raise ValueError(f"Количество постов должно быть от 1 до {MAX_BATCH_COUNT}.")
+    if style not in ("random", *STYLE_FUNCS):
+        raise ValueError(f"Неизвестный стиль карточки: {style}")
     init_db()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
     for i in range(1, count + 1):
         try:
             fact = generate_fact(prompt)
-        except Exception as e:  # одна неудачная генерация не должна валить весь запуск
+        except Exception as e:
+            logger.exception("[%s/%s] Ошибка генерации", i, count)
             print(f"[{i}/{count}] Ошибка генерации: {e}")
             continue
-
-        title = fact["title"].strip()
-        body = fact["body"].strip()
-        top_label = str(fact.get("top_label", "")).strip()
-        bottom_label = str(fact.get("bottom_label", "")).strip()
-        highlight = str(fact.get("card_highlight") or title).strip()
-
-        with sqlite3.connect(DB_PATH) as conn:
-            if conn.execute(
-                "SELECT 1 FROM posts WHERE lower(trim(title)) = ?", (title.lower(),)
-            ).fetchone():
-                print(f"[{i}/{count}] Пропущен дубль: {title}")
-                continue
-
-            next_num = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM posts").fetchone()[0]
-            rng = random.Random(next_num)
-            pal = rng.choice(PALETTES)
-            chosen = style if style != "random" else rng.choice(list(STYLE_FUNCS))
-            img_path = OUT_DIR / f"fact_{next_num:03d}_{pal['name']}_{chosen}.jpg"
-
-            render_card(img_path, top_label, bottom_label, highlight, pal, chosen, seed=next_num)
-
-            conn.execute(
-                """
-                INSERT INTO posts
-                    (title, body, top_label, bottom_label, highlight, theme_name, raw_json,
-                     image_path, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft_local', ?)
-                """,
-                (
-                    title, body, top_label, bottom_label, highlight,
-                    f"{pal['name']}/{chosen}", fact["_raw_text"], str(img_path),
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
-
-        created.append(img_path)
-        print("=" * 60)
-        print(f"[{i}/{count}] #{next_num} ({pal['name']}, {chosen}) -> {img_path}")
-        print(f"Заголовок: {title}")
-        print(f"Плашки:    [{top_label}] / [{bottom_label}]")
-        print(f"Акцент:    {highlight}")
-        print(f"Текст ({len(body)} симв.):\n{body}")
+        title = fact["title"]
+        body = fact["body"]
+        top_label = fact["top_label"]
+        bottom_label = fact["bottom_label"]
+        highlight = fact["card_highlight"] or title
+        img_path: Path | None = None
+        try:
+            with sqlite3.connect(DB_PATH, timeout=30) as conn:
+                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute("BEGIN IMMEDIATE")
+                duplicate = conn.execute(
+                    "SELECT 1 FROM posts WHERE lower(trim(title)) = ? LIMIT 1",
+                    (title.lower(),),
+                ).fetchone()
+                if duplicate:
+                    logger.info("Пропущен точный дубль заголовка: %s", title)
+                    print(f"[{i}/{count}] Пропущен дубль: {title}")
+                    continue
+                cursor = conn.execute(
+                    """INSERT INTO posts
+                       (title, body, top_label, bottom_label, highlight, theme_name,
+                        raw_json, image_path, status, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft_local', ?)""",
+                    (
+                        title, body, top_label, bottom_label, highlight, "",
+                        fact["_raw_text"], "pending", datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+                post_id = cursor.lastrowid
+                rng = random.Random(post_id)
+                pal = rng.choice(PALETTES)
+                chosen = style if style != "random" else rng.choice(list(STYLE_FUNCS))
+                img_path = OUT_DIR / f"fact_{post_id:03d}_{pal['name']}_{chosen}.jpg"
+                temp_path = img_path.with_name(img_path.stem + ".tmp" + img_path.suffix)
+                try:
+                    render_card(temp_path, top_label, bottom_label, highlight, pal, chosen, seed=post_id)
+                    os.replace(temp_path, img_path)
+                    conn.execute(
+                        "UPDATE posts SET theme_name = ?, image_path = ? WHERE id = ?",
+                        (f"{pal['name']}/{chosen}", str(img_path), post_id),
+                    )
+                except Exception:
+                    temp_path.unlink(missing_ok=True)
+                    img_path.unlink(missing_ok=True)
+                    raise
+            created.append(img_path)
+            print("=" * 60)
+            print(f"[{i}/{count}] #{post_id} ({pal['name']}, {chosen}) -> {img_path}")
+            print(f"Заголовок: {title}")
+            print(f"Плашки:    [{top_label}] / [{bottom_label}]")
+            print(f"Акцент:    {highlight}")
+            print(f"Текст ({len(body)} симв.):\n{body}")
+        except Exception as e:
+            if img_path is not None:
+                img_path.unlink(missing_ok=True)
+                img_path.with_name(img_path.stem + ".tmp" + img_path.suffix).unlink(missing_ok=True)
+            logger.exception("[%s/%s] Ошибка сохранения поста", i, count)
+            print(f"[{i}/{count}] Ошибка сохранения: {e}")
         if i < count:
             time.sleep(2)
     return created
@@ -517,6 +621,7 @@ DEMO_TEXTS = [
 
 
 def run_demo(style: str) -> list[Path]:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     created = []
     for n, text in enumerate(DEMO_TEXTS, 1):
         rng = random.Random(n)
@@ -538,12 +643,13 @@ def main():
     p.add_argument("--open", action="store_true", help="открыть созданные картинки")
     p.add_argument("--demo", action="store_true", help="только карточки-примеры, без Gemini и БД")
     args = p.parse_args()
-
-    OUT_DIR.mkdir(exist_ok=True)
+    if not args.demo and not 1 <= args.count <= MAX_BATCH_COUNT:
+        p.error(f"--count должен быть от 1 до {MAX_BATCH_COUNT}")
+    if not args.demo and len(args.prompt.strip()) > MAX_PROMPT_LENGTH:
+        p.error(f"--prompt не должен превышать {MAX_PROMPT_LENGTH} символов")
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     if not BOLD_PATH:
-        print("Внимание: TrueType-шрифт не найден. Задайте FONT_BOLD=путь/к/шрифту.ttf, "
-              "иначе текст будет мелким.")
-
+        logger.warning("TrueType-шрифт не найден. Задайте FONT_BOLD=путь/к/шрифту.ttf.")
     created = run_demo(args.style) if args.demo else run_batch(args.prompt, args.count, args.style)
     if args.open:
         for path in created:
