@@ -2,6 +2,8 @@ import unittest
 
 from fact_quality import (
     extract_grounding_sources,
+    extract_search_entry_point,
+    extract_search_queries,
     find_near_duplicate,
     has_grounding_support,
     has_independent_sources,
@@ -49,6 +51,8 @@ class GroundingTests(unittest.TestCase):
                         {"web": {"title": "Duplicate URL", "uri": "https://www.nasa.gov/article?id=2"}},
                         {"web": {"title": "Unsafe scheme", "uri": "javascript:alert(1)"}},
                     ],
+                    "searchEntryPoint": {"renderedContent": "<div>Google search suggestions</div>"},
+                    "webSearchQueries": ["test query one", "test query two"],
                     "groundingSupports": [
                         {"groundingChunkIndices": [0, 1, 2, 3]}
                     ],
@@ -60,6 +64,10 @@ class GroundingTests(unittest.TestCase):
         sources = extract_grounding_sources(self.response)
         self.assertEqual(len(sources), 2)
         self.assertEqual({source["domain"] for source in sources}, {"www.nasa.gov", "www.esa.int"})
+
+    def test_extracts_google_search_suggestions_and_queries(self):
+        self.assertIn("Google search suggestions", extract_search_entry_point(self.response))
+        self.assertEqual(extract_search_queries(self.response), ["test query one", "test query two"])
 
     def test_requires_grounding_support(self):
         self.assertTrue(has_grounding_support(self.response))
