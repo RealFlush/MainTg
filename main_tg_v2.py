@@ -519,7 +519,7 @@ def generate_fact(user_prompt: str) -> dict:
             "system_instruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"parts": [{"text": prompt}]}],
             "tools": [{"google_search": {}}],
-            "generationConfig": {"temperature": 0.35, "responseMimeType": "application/json"},
+            "generationConfig": {"temperature": 0.35},
         }
         data = gemini_request(payload)
         raw = extract_candidate_text(data)
