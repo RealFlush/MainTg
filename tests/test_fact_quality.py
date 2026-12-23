@@ -43,6 +43,7 @@ class GroundingTests(unittest.TestCase):
             "candidates": [{
                 "groundingMetadata": {
                     "groundingChunks": [
+                        {"web": {"title": "Google Search", "uri": "https://www.google.com/search?q=topic"}},
                         {"web": {"title": "NASA", "uri": "https://www.nasa.gov/article?id=1"}},
                         {"web": {"title": "ESA", "uri": "https://www.esa.int/article"}},
                         {"web": {"title": "Duplicate URL", "uri": "https://www.nasa.gov/article?id=2"}},
