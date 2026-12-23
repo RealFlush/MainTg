@@ -88,6 +88,9 @@ def extract_grounding_sources(response: dict) -> list[dict]:
         parsed = urlparse(uri)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             continue
+        host = (parsed.hostname or "").lower()
+        if host == "google.com" or host.endswith(".google.com") or host.endswith(".googleusercontent.com"):
+            continue
         canonical = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
         if canonical in seen:
             continue
@@ -111,3 +114,20 @@ def has_grounding_support(response: dict) -> bool:
         support.get("groundingChunkIndices")
         for support in (metadata.get("groundingSupports") or [])
     )
+
+
+def extract_search_entry_point(response: dict) -> str:
+    candidates = response.get("candidates") or []
+    if not candidates:
+        return ""
+    metadata = candidates[0].get("groundingMetadata") or {}
+    entry_point = metadata.get("searchEntryPoint") or {}
+    return str(entry_point.get("renderedContent") or "")
+
+
+def extract_search_queries(response: dict) -> list[str]:
+    candidates = response.get("candidates") or []
+    if not candidates:
+        return []
+    metadata = candidates[0].get("groundingMetadata") or {}
+    return [str(query) for query in (metadata.get("webSearchQueries") or []) if query]
