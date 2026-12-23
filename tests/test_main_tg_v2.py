@@ -101,15 +101,38 @@ class PersistenceTests(unittest.TestCase):
 
         self.assertEqual(len(created), 1)
         self.assertTrue(created[0].is_file())
+        review_path = created[0].with_suffix(".review.html")
+        self.assertTrue(review_path.is_file())
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
-                "SELECT id, image_path, status, sources_json, quality_status FROM posts"
+                "SELECT id, image_path, status, sources_json, quality_status, review_path FROM posts"
             ).fetchone()
         self.assertEqual(row[0], 1)
         self.assertEqual(row[1], str(created[0]))
         self.assertEqual(row[2], "needs_review")
         self.assertEqual(row[3], "[]")
         self.assertEqual(row[4], "needs_review")
+        self.assertEqual(row[5], str(review_path))
+
+    def test_review_page_escapes_fact_text_and_renders_search_suggestions(self):
+        path = self.out_dir / "review.html"
+        fact = {
+            "title": "<опасный заголовок>",
+            "body": "Текст & проверка",
+            "_search_queries": ["проверочный запрос"],
+            "_search_entry_point_html": "<div>Google Search suggestions</div>",
+        }
+        sources = [{
+            "title": "Источник & публикация",
+            "url": "https://example.com/article?a=1&b=2",
+            "domain": "example.com",
+        }]
+        main_tg_v2.write_review_page(path, fact, sources)
+        content = path.read_text(encoding="utf-8")
+        self.assertIn("&lt;опасный заголовок&gt;", content)
+        self.assertIn("Google Search suggestions", content)
+        self.assertIn("проверочный запрос", content)
+        self.assertIn("a=1&amp;b=2", content)
 
     def test_rolls_back_post_if_image_render_fails(self):
         with patch.object(main_tg_v2, "DB_PATH", self.db_path), \
