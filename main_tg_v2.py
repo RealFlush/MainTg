@@ -17,6 +17,8 @@ from pathlib import Path
 import httpx
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+from fact_quality import extract_grounding_sources, find_near_duplicate, has_independent_sources
+
 DB_PATH = Path(os.getenv("DB_PATH", "facts.sqlite"))
 OUT_DIR = Path(os.getenv("OUT_DIR", "cards_out"))
 CHANNEL_NAME = os.getenv("CHANNEL_NAME", "")
@@ -36,6 +38,8 @@ MAX_PROMPT_LENGTH = 500
 MIN_BODY_LENGTH = 450
 MAX_BODY_LENGTH = 650
 GENERATION_ATTEMPTS = 2
+MIN_GROUNDING_SOURCES = 2
+DUPLICATE_CHECK_LIMIT = 250
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -310,9 +314,16 @@ def init_db():
                 raw_json TEXT,
                 image_path TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'draft_local',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                sources_json TEXT NOT NULL DEFAULT '[]',
+                quality_status TEXT NOT NULL DEFAULT 'needs_review'
             )
         """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(posts)")}
+        if "sources_json" not in columns:
+            conn.execute("ALTER TABLE posts ADD COLUMN sources_json TEXT NOT NULL DEFAULT '[]'")
+        if "quality_status" not in columns:
+            conn.execute("ALTER TABLE posts ADD COLUMN quality_status TEXT NOT NULL DEFAULT 'needs_review'")
 
 
 def get_used_titles(limit: int = 50) -> list[str]:
@@ -481,6 +492,8 @@ def generate_fact(user_prompt: str) -> dict:
     system_instruction = (
         "Ты редактор Telegram-канала с редкими, точными и увлекательными фактами. "
         "Не выдумывай сведения, даты, числа и источники. Если не уверен в факте, выбери другой. "
+        "Используй Google Search для проверки конкретных утверждений и отдавай предпочтение "
+        "официальным, научным и первичным источникам. Не считай поисковый сниппет доказательством. "
         "Отвечай строго валидным JSON без markdown-блоков и лишнего текста."
     )
     feedback = ""
@@ -489,6 +502,8 @@ def generate_fact(user_prompt: str) -> dict:
         prompt = f"""
 Тема: {json.dumps(user_prompt, ensure_ascii=False)}.
 Дай ОДИН редкий, достоверный и интересный факт на русском языке. Без выдуманных фактов и кликбейта.
+Проверь ключевые утверждения через Google Search. Выбери факт, для которого нашлись как минимум
+два независимых источника с подтверждающей информацией. Если такого факта нет, выбери другой.
 Не повторяй заголовки из списка: {json.dumps(avoid_text, ensure_ascii=False)}.
 Не начинай текст штампами вроде «Знаете ли вы».
 {feedback}
@@ -503,14 +518,23 @@ def generate_fact(user_prompt: str) -> dict:
         payload = {
             "system_instruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.65, "responseMimeType": "application/json"},
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.35, "responseMimeType": "application/json"},
         }
         data = gemini_request(payload)
         raw = extract_candidate_text(data)
         try:
             parsed = json.loads(clean_json_text(raw))
             fact = validate_fact(parsed)
+            sources = extract_grounding_sources(data)
+            if not has_independent_sources(sources, MIN_GROUNDING_SOURCES):
+                raise ValueError(
+                    f"Недостаточно независимых источников Google Search: найдено {len(sources)}, "
+                    f"нужно минимум {MIN_GROUNDING_SOURCES} разных домена."
+                )
             fact["_raw_text"] = raw
+            fact["_sources"] = sources
+            fact["_quality_status"] = "source_backed_ai_review"
             return fact
         except (json.JSONDecodeError, ValueError) as exc:
             last_validation_error = exc
@@ -559,22 +583,36 @@ def run_batch(prompt: str, count: int, style: str) -> list[Path]:
             with sqlite3.connect(DB_PATH, timeout=30) as conn:
                 conn.execute("PRAGMA busy_timeout = 30000")
                 conn.execute("BEGIN IMMEDIATE")
-                duplicate = conn.execute(
-                    "SELECT 1 FROM posts WHERE lower(trim(title)) = ? LIMIT 1",
-                    (title.lower(),),
-                ).fetchone()
+                recent_rows = conn.execute(
+                    """SELECT id, title, body FROM posts
+                       ORDER BY id DESC LIMIT ?""",
+                    (DUPLICATE_CHECK_LIMIT,),
+                ).fetchall()
+                recent_posts = [
+                    {"id": row[0], "title": row[1], "body": row[2]}
+                    for row in recent_rows
+                ]
+                duplicate = find_near_duplicate(
+                    {"title": title, "body": body}, recent_posts
+                )
                 if duplicate:
-                    logger.info("Пропущен точный дубль заголовка: %s", title)
-                    print(f"[{i}/{count}] Пропущен дубль: {title}")
+                    logger.info(
+                        "Пропущен похожий материал: %s (совпадение заголовка %.2f, текста %.2f)",
+                        title, duplicate["title_score"], duplicate["body_score"],
+                    )
+                    print(f"[{i}/{count}] Возможно, повторяет пост #{duplicate['id']}: {duplicate['title']}")
                     continue
+                sources = fact.get("_sources", [])
                 cursor = conn.execute(
                     """INSERT INTO posts
                        (title, body, top_label, bottom_label, highlight, theme_name,
-                        raw_json, image_path, status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft_local', ?)""",
+                        raw_json, image_path, status, created_at, sources_json, quality_status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'needs_review', ?, ?, ?)""",
                     (
                         title, body, top_label, bottom_label, highlight, "",
                         fact["_raw_text"], "pending", datetime.now(timezone.utc).isoformat(),
+                        json.dumps(sources, ensure_ascii=False),
+                        fact.get("_quality_status", "needs_review"),
                     ),
                 )
                 post_id = cursor.lastrowid
